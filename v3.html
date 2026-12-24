@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadlock build guide</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9efe9;--card:#f8fbf7;--ink:#14261f;--line:#8fa89a;--hi:#8a5a00}
+@media(prefers-color-scheme:dark){:root{--bg:#10201b;--card:#183029;--ink:#e4eee6;--line:#49695b;--hi:#f0b84a}}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 Verdana,sans-serif;max-width:44rem;margin:auto;padding:1rem}
+h1,h2{font-family:Georgia,serif;color:var(--hi)}
+.row{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0}
+.slot{width:5.2rem;height:5.8rem;border:2px dashed var(--line);border-radius:8px;background:var(--card);color:inherit;font:inherit;font-size:.75rem;cursor:pointer;padding:.2rem}
+.slot.on{border:3px solid var(--hi)}
+.slot img{width:3.2rem;height:3.2rem;object-fit:cover;display:block;margin:auto}
+.slot b{font-size:1.6rem;display:block}
+input,#go{font:inherit;width:100%;box-sizing:border-box;padding:.6rem;margin:.3rem 0}
+li{background:var(--card);border-left:4px solid var(--line);margin:.4rem 0;padding:.4rem .6rem}
+.weapon{border-left-color:#d9861f}.vitality{border-left-color:#4f9d3a}.spirit{border-left-color:#8c5ad1}
+.hint{display:flex;align-items:center;gap:.4rem;font:inherit;padding:.3rem .6rem;background:var(--card);color:inherit;border:1px solid var(--line);border-radius:8px;cursor:pointer}
+.hint img{width:2.4rem;height:2.4rem;object-fit:cover}
+.icon{width:2.6rem;height:2.6rem;object-fit:contain;float:left;margin-right:.6rem;background:#24332d;border-radius:6px}
+li{overflow:hidden}
+.full{display:grid;grid-template-columns:repeat(auto-fill,minmax(6.5rem,1fr));gap:.5rem}
+.cell{border:3px solid var(--line);border-radius:8px;background:var(--card);text-align:center;font-size:.72rem;padding:.4rem}
+.cell .icon{float:none;display:block;margin:0 auto .3rem}
+.cell.weapon{border-color:#d9861f}.cell.vitality{border-color:#4f9d3a}.cell.spirit{border-color:#8c5ad1}
+select{font:inherit;margin-left:.3rem}
+.tag{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:.3rem .6rem}
+</style>
+</head>
+<body>
+<h1>Deadlock build guide</h1>
+<h2>Your hero</h2><div class="row" id="me"></div>
+<h2>Enemy team</h2><div class="row" id="foes"></div>
+<div class="row" id="threats"></div>
+<input id="name" placeholder="Type a hero name, then press Enter" autocomplete="off">
+<div class="row" id="hints"></div>
+<button id="go" disabled>Show my build</button>
+<div id="plan"></div>
+<div id="out" aria-live="polite">Loading heroes…</div>
+
+<script>
+const API = "https://api.deadlock-api.com/v1";
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+let heroes = [], picks = Array(7).fill(null), active = 0, items;
+
+async function get(path) {
+  const r = await fetch(API + path);
+  if (!r.ok) throw new Error("data service error " + r.status);
+  return r.json();
+}
+
+const rank = new Map(); // hero id -> threat level, 1 is highest
+let data = null;
+
+function drawThreats() {
+  const foes = picks.slice(1).filter(Boolean);
+  for (const id of [...rank.keys()]) if (!foes.some(h => h.id === id)) rank.delete(id);
+  for (const h of foes) if (!rank.has(h.id))
+    rank.set(h.id, [1, 2, 3, 4, 5, 6].find(n => ![...rank.values()].includes(n)));
+  $("threats").innerHTML = foes.length ? "<b>Threat level (1 = biggest):</b>" : "";
+  for (const h of foes) {
+    const label = document.createElement("label");
+    label.className = "tag";
+    label.innerHTML = `${esc(h.name)}<select>${[1, 2, 3, 4, 5, 6].map(n =>
+      `<option ${n === rank.get(h.id) ? "selected" : ""}>${n}</option>`).join("")}</select>`;
+    label.querySelector("select").onchange = e => {
+      const level = Number(e.target.value);
+      const other = [...rank.keys()].find(id => rank.get(id) === level);
+      if (other !== undefined) rank.set(other, rank.get(h.id)); // swap
+      rank.set(h.id, level);
+      drawThreats();
+      if (data) showThreats();
+    };
+    $("threats").append(label);
+  }
+}
+
+function showThreats() {
+  const top = [...data.enemies].sort((a, b) => rank.get(a.id) - rank.get(b.id)).slice(0, 3);
+  // how much better the item does against this enemy, and how often it is bought
+  const against = (item, e) => {
+    const v = data.tables.get(e.id).get(item.id);
+    if (!v) return null;
+    const base = item.score - item.change;
+    const total = data.totals.get(e.id);
+    return {lift: (v.wins - base * v.matches) / (v.matches + 200),
+      bought: total >= v.matches ? `bought in ${Math.round(v.matches / total * 100)}% of games`
+                                 : `bought ${v.matches} times`};
+  };
+  const line = (item, text) => `<li class="${esc(item.item_slot_type)}">${icon(item)}
+    <b>${esc(item.name)}</b><br>${text}</li>`;
+  const note = (e, a) => `vs ${esc(e.name)}: ${a.bought}, +${(a.lift * 100).toFixed(1)} points`;
+
+  const shared = data.scored.map(item => {
+    const hits = top.map((e, k) => ({e, a: against(item, e), weight: 3 - k}))
+      .filter(h => h.a && h.a.lift > 0);
+    return {item, hits, total: hits.reduce((n, h) => n + h.weight * h.a.lift, 0)};
+  }).filter(x => x.hits.length > 1).sort((a, b) => b.total - a.total).slice(0, 3);
+
+  let html = "<h2>Covers more than one threat</h2><ul>" +
+    (shared.map(x => line(x.item, x.hits.map(h => note(h.e, h.a)).join("<br>"))).join("")
+      || "<li>No item helps against two of your top threats</li>") + "</ul>";
+
+  for (const e of top) {
+    const best = data.scored.map(item => ({item, a: against(item, e)}))
+      .filter(x => x.a && x.a.lift > 0).sort((a, b) => b.a.lift - a.a.lift).slice(0, 2);
+    html += `<h2>Threat ${rank.get(e.id)}: ${esc(e.name)}</h2><ul>` +
+      (best.map(x => line(x.item, note(e, x.a))).join("")
+        || "<li>No item stands out in the data</li>") + "</ul>";
+  }
+  $("plan").innerHTML = html;
+}
+
+function draw() {
+  drawThreats();
+  $("me").innerHTML = ""; $("foes").innerHTML = "";
+  picks.forEach((h, i) => {
+    const b = document.createElement("button");
+    b.className = "slot" + (i === active ? " on" : "");
+    const img = h && h.images && h.images.icon_image_small;
+    b.innerHTML = h
+      ? (img ? `<img src="${esc(img)}" alt="">` : "") + esc(h.name)
+      : `<b>+</b>${i ? "Enemy " + i : "You"}`;
+    b.onclick = () => { picks[i] = null; active = i; data = null; $("plan").innerHTML = ""; draw(); suggest(); $("name").focus(); };
+    $(i ? "foes" : "me").append(b);
+  });
+  $("go").disabled = !picks[0] || !picks.slice(1).some(Boolean);
+}
+
+function matches() {
+  const text = $("name").value.trim().toLowerCase();
+  if (!text) return [];
+  const starts = h => h.name.toLowerCase().startsWith(text);
+  return heroes.filter(h => !picks.includes(h) &&
+      (starts(h) || h.name.toLowerCase().split(" ").some(w => w.startsWith(text))))
+    .sort((a, b) => starts(b) - starts(a));
+}
+
+function suggest() {
+  $("hints").innerHTML = "";
+  matches().forEach(h => {
+    const b = document.createElement("button");
+    b.className = "hint";
+    const img = h.images && h.images.icon_image_small;
+    b.innerHTML = (img ? `<img src="${esc(img)}" alt="">` : "") + esc(h.name);
+    b.onclick = () => addHero(h);
+    $("hints").append(b);
+  });
+}
+
+function addHero(hero) {
+  if (!hero || active < 0) return;
+  picks[active] = hero;
+  data = null;
+  $("plan").innerHTML = "";
+  active = picks.indexOf(null);
+  $("name").value = "";
+  draw();
+  suggest();
+  $("name").focus();
+}
+
+function icon(i) {
+  const src = i.shop_image_small || i.shop_image || i.image;
+  return src ? `<img class="icon" src="${esc(src)}" alt="">` : "";
+}
+
+async function build() {
+  $("go").disabled = true;
+  data = null;
+  $("plan").innerHTML = "";
+  $("out").textContent = "Working out your build…";
+  try {
+    items = items || await get("/assets/items");
+    const info = new Map(items.filter(i => i.type === "upgrade" && i.item_tier).map(i => [i.id, i]));
+    const base = `/analytics/item-stats?hero_id=${picks[0].id}`;
+    const all = (await get(base)).filter(r => info.has(r.item_id) && r.matches);
+    if (!all.length) throw new Error("no match data for this hero yet");
+    const versus = [];
+    for (const e of picks.slice(1).filter(Boolean)) {
+      const rows = await get(`${base}&enemy_hero_ids=${e.id}&min_matches=20`);
+      versus.push(new Map(rows.map(r => [r.item_id, r])));
+    }
+    const popular = Math.max(...all.map(r => r.matches)) * 0.05;
+    const scored = all.filter(r => r.matches >= popular * (info.get(r.item_id).item_tier > 2 ? 0.2 : 1)).map(r => {
+      const rate = r.wins / r.matches;
+      // +200 pulls small samples back towards the normal win rate
+      const change = versus.reduce((sum, t) => {
+        const v = t.get(r.item_id);
+        return sum + (v ? (v.wins - rate * v.matches) / (v.matches + 200) : 0);
+      }, 0) / versus.length;
+      return {...info.get(r.item_id), time: r.avg_buy_time_s, score: rate + change, change};
+    });
+    show(scored);
+    const enemies = picks.slice(1).filter(Boolean);
+    // total games against each enemy, for the "bought in %" figures
+    const pairs = await get("/analytics/hero-counter-stats?same_lane_filter=false").catch(() => []);
+    const totals = new Map(pairs.filter(p => p.hero_id === picks[0].id)
+      .map(p => [p.enemy_hero_id, p.matches_played]));
+    data = {scored, enemies, totals, tables: new Map(enemies.map((e, k) => [e.id, versus[k]]))};
+    showThreats();
+  } catch (err) {
+    $("out").textContent = `Couldn't build: ${err.message}. Wait a minute and try again.`;
+  }
+  draw();
+}
+
+function show(scored) {
+  // [title, how many items to buy from each tier]
+  const phases = [["Lane phase: tiers 1 and 2", [[1, 4], [2, 2]]],
+                  ["Mid game: tiers 2 and 3", [[2, 2], [3, 4]]],
+                  ["Late game: tiers 3 and 4", [[3, 2], [4, 4]]]];
+  const names = {weapon: "Gun", spirit: "Spirit", vitality: "Health"};
+  const price = {1: 800, 2: 1600, 3: 3200, 4: 6400};
+  const cost = i => i.cost || price[i.item_tier] || 0;
+  const parts = i => i.component_items || [];
+  const used = new Set(); // items bought, upgraded or sold already
+  let inv = [], step = 0, html = "";
+
+  for (const [title, wanted] of phases) {
+    let list = "";
+    for (const [tier, count] of wanted) {
+      for (let n = 0; n < count; n++) {
+        // items that upgrade something you own get a small head start
+        const value = i => i.score + (inv.some(o => parts(i).includes(o.class_name)) ? 0.03 : 0);
+        const item = scored.filter(i => i.item_tier === tier && !used.has(i.class_name) &&
+            !inv.some(o => parts(o).includes(i.class_name)))
+          .sort((a, b) => value(b) - value(a))[0];
+        if (!item) break;
+        used.add(item.class_name);
+        const old = inv.filter(o => parts(item).includes(o.class_name));
+        let action = "Buy", pay = cost(item);
+        if (old.length) {
+          action = `Upgrade ${old.map(o => esc(o.name)).join(" + ")} into`;
+          pay -= old.reduce((sum, o) => sum + cost(o), 0);
+          inv = inv.filter(o => !old.includes(o));
+        } else if (inv.length >= 12) {
+          const weak = [...inv].sort((a, b) => a.item_tier - b.item_tier || a.score - b.score)[0];
+          if (weak.item_tier >= item.item_tier) continue;
+          action = `Sell ${esc(weak.name)}, then buy`;
+          inv = inv.filter(o => o !== weak);
+        }
+        inv.push(item);
+        list += `<li class="${esc(item.item_slot_type)}" value="${++step}">${icon(item)}
+          ${action} <b>${esc(item.name)}</b><br>Tier ${tier}, ${names[item.item_slot_type] || "Other"},
+          ${pay} souls. Against this team: ${(item.change * 100).toFixed(1)} points.</li>`;
+      }
+    }
+    const spent = type => inv.filter(i => i.item_slot_type === type).reduce((n, i) => n + cost(i), 0);
+    html += `<h2>${title}</h2><ol>${list || "<li>Not enough data</li>"}</ol>
+      <p>${inv.length} of 12 slots used. Invested: Gun ${spent("weapon")},
+      Spirit ${spent("spirit")}, Health ${spent("vitality")}</p>`;
+  }
+
+  const cells = inv.map(i =>
+    `<div class="cell ${esc(i.item_slot_type)}">${icon(i)}${esc(i.name)}</div>`).join("");
+  const next = inv.filter(i => i.item_tier < 3)
+    .sort((a, b) => a.item_tier - b.item_tier || a.score - b.score)
+    .map(i => esc(i.name)).join(", then ");
+  $("out").innerHTML = html + `<h2>Final build</h2><div class="full">${cells}</div>` +
+    (next ? `<p><b>Sell next if you want something better:</b> ${next}</p>` : "");
+}
+
+$("name").addEventListener("keydown", e => { if (e.key === "Enter") addHero(matches()[0]); });
+$("name").addEventListener("input", suggest);
+$("go").onclick = build;
+draw();
+get("/assets/heroes?only_active=true").then(data => {
+  heroes = data.sort((a, b) => a.name.localeCompare(b.name));
+  $("out").textContent = "";
+}).catch(err => $("out").textContent = "Couldn't load heroes: " + err.message);
+</script>
+</body>
+</html>
