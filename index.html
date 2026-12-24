@@ -1,0 +1,138 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Deadlock build guide</title>
+<style>
+:root{color-scheme:light dark;--bg:#e9efe9;--card:#f8fbf7;--ink:#14261f;--line:#8fa89a;--hi:#8a5a00}
+@media(prefers-color-scheme:dark){:root{--bg:#10201b;--card:#183029;--ink:#e4eee6;--line:#49695b;--hi:#f0b84a}}
+body{background:var(--bg);color:var(--ink);font:15px/1.5 Verdana,sans-serif;max-width:44rem;margin:auto;padding:1rem}
+h1,h2{font-family:Georgia,serif;color:var(--hi)}
+.row{display:flex;flex-wrap:wrap;gap:.5rem;margin:.5rem 0}
+.slot{width:5.2rem;height:5.8rem;border:2px dashed var(--line);border-radius:8px;background:var(--card);color:inherit;font:inherit;font-size:.75rem;cursor:pointer;padding:.2rem}
+.slot.on{border:3px solid var(--hi)}
+.slot img{width:3.2rem;height:3.2rem;object-fit:cover;display:block;margin:auto}
+.slot b{font-size:1.6rem;display:block}
+input,#go{font:inherit;width:100%;box-sizing:border-box;padding:.6rem;margin:.3rem 0}
+li{background:var(--card);border-left:4px solid var(--line);margin:.4rem 0;padding:.4rem .6rem}
+.weapon{border-left-color:#d9861f}.vitality{border-left-color:#4f9d3a}.spirit{border-left-color:#8c5ad1}
+</style>
+</head>
+<body>
+<h1>Deadlock build guide</h1>
+<h2>Your hero</h2><div class="row" id="me"></div>
+<h2>Enemy team</h2><div class="row" id="foes"></div>
+<input id="name" list="list" placeholder="Type a hero name, then press Enter" autocomplete="off">
+<datalist id="list"></datalist>
+<button id="go" disabled>Show my build</button>
+<div id="out" aria-live="polite">Loading heroes…</div>
+
+<script>
+const API = "https://api.deadlock-api.com/v1";
+const $ = id => document.getElementById(id);
+const esc = s => String(s).replace(/[&<>"]/g, c => `&#${c.charCodeAt(0)};`);
+let heroes = [], picks = Array(7).fill(null), active = 0, items;
+
+async function get(path) {
+  const r = await fetch(API + path);
+  if (!r.ok) throw new Error("data service error " + r.status);
+  return r.json();
+}
+
+function draw() {
+  $("me").innerHTML = ""; $("foes").innerHTML = "";
+  picks.forEach((h, i) => {
+    const b = document.createElement("button");
+    b.className = "slot" + (i === active ? " on" : "");
+    const img = h && h.images && h.images.icon_image_small;
+    b.innerHTML = h
+      ? (img ? `<img src="${esc(img)}" alt="">` : "") + esc(h.name)
+      : `<b>+</b>${i ? "Enemy " + i : "You"}`;
+    b.onclick = () => { picks[i] = null; active = i; draw(); $("name").focus(); };
+    $(i ? "foes" : "me").append(b);
+  });
+  $("go").disabled = !picks[0] || !picks.slice(1).some(Boolean);
+}
+
+function addHero() {
+  const text = $("name").value.trim().toLowerCase();
+  if (!text) return;
+  const free = h => !picks.includes(h);
+  const hero = heroes.find(h => free(h) && h.name.toLowerCase() === text)
+            || heroes.find(h => free(h) && h.name.toLowerCase().startsWith(text));
+  if (!hero || active < 0) return;
+  picks[active] = hero;
+  active = picks.indexOf(null);
+  $("name").value = "";
+  draw();
+}
+
+async function build() {
+  $("go").disabled = true;
+  $("out").textContent = "Working out your build…";
+  try {
+    items = items || await get("/assets/items");
+    const info = new Map(items.filter(i => i.type === "upgrade" && i.item_tier).map(i => [i.id, i]));
+    const base = `/analytics/item-stats?hero_id=${picks[0].id}`;
+    const all = (await get(base)).filter(r => info.has(r.item_id) && r.matches);
+    if (!all.length) throw new Error("no match data for this hero yet");
+    const versus = [];
+    for (const e of picks.slice(1).filter(Boolean)) {
+      const rows = await get(`${base}&enemy_hero_ids=${e.id}&min_matches=20`);
+      versus.push(new Map(rows.map(r => [r.item_id, r])));
+    }
+    const popular = Math.max(...all.map(r => r.matches)) * 0.05;
+    const scored = all.filter(r => r.matches >= popular).map(r => {
+      const rate = r.wins / r.matches;
+      // +200 pulls small samples back towards the normal win rate
+      const change = versus.reduce((sum, t) => {
+        const v = t.get(r.item_id);
+        return sum + (v ? (v.wins - rate * v.matches) / (v.matches + 200) : 0);
+      }, 0) / versus.length;
+      return {...info.get(r.item_id), time: r.avg_buy_time_s, score: rate + change, change};
+    });
+    show(scored);
+  } catch (err) {
+    $("out").textContent = `Couldn't build: ${err.message}. Wait a minute and try again.`;
+  }
+  draw();
+}
+
+function show(scored) {
+  const phases = [["Lane phase (first 9 minutes)", 0, 540],
+                  ["Mid game (9 to 20 minutes)", 540, 1200],
+                  ["Late game (after 20 minutes)", 1200, Infinity]];
+  const names = {weapon: "Gun", spirit: "Spirit", vitality: "Health"};
+  const spent = {weapon: 0, spirit: 0, vitality: 0};
+  const price = {1: 800, 2: 1600, 3: 3200, 4: 6400};
+  let step = 0;
+  $("out").innerHTML = phases.map(([title, from, to]) => {
+    const chosen = scored.filter(i => i.time >= from && i.time < to)
+      .sort((a, b) => b.score - a.score).slice(0, 4)
+      .sort((a, b) => a.time - b.time);
+    const list = chosen.map(i => {
+      const cost = i.cost || price[i.item_tier] || 0;
+      spent[i.item_slot_type] += cost;
+      return `<li class="${esc(i.item_slot_type)}" value="${++step}"><b>${esc(i.name)}</b>
+        (${names[i.item_slot_type] || "Other"}, ${cost} souls)<br>
+        Usually bought around minute ${Math.round(i.time / 60)}.
+        Against this team: ${(i.change * 100).toFixed(1)} points.</li>`;
+    }).join("");
+    return `<h2>${title}</h2><ol>${list || "<li>Not enough data</li>"}</ol>
+      <p>Souls invested so far: Gun ${spent.weapon}, Spirit ${spent.spirit}, Health ${spent.vitality}</p>`;
+  }).join("");
+}
+
+$("name").addEventListener("keydown", e => { if (e.key === "Enter") addHero(); });
+$("name").addEventListener("change", addHero);
+$("go").onclick = build;
+draw();
+get("/assets/heroes?only_active=true").then(data => {
+  heroes = data.sort((a, b) => a.name.localeCompare(b.name));
+  $("list").innerHTML = heroes.map(h => `<option value="${esc(h.name)}">`).join("");
+  $("out").textContent = "";
+}).catch(err => $("out").textContent = "Couldn't load heroes: " + err.message);
+</script>
+</body>
+</html>
